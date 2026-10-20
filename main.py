@@ -30,6 +30,7 @@ from astrbot.core.utils.io import download_image_by_url, save_temp_img
 from .config_migration import migrate_legacy_config
 from .data_migration import migrate_legacy_data_dir
 from .gemini_generator import GeminiImageGenerator
+from .generation_tasks import GenerationTracker
 from .rate_limit import RateLimitStore
 from .session_registry import SessionRegistry, describe_subject
 
@@ -209,6 +210,7 @@ class GeminiImageGenerationTool(FunctionTool[AstrAgentContext]):
                     resolution=res,
                     thinking_level=thinking_level,
                     task_id=task_id,
+                    user_id=request_user_id,
                     session_subject_id=rate_limit_subject_id,
                     rate_limit_subject_id=(
                         rate_limit_subject_id if rate_limit_enabled else None
@@ -285,6 +287,7 @@ class GeminiImagePlugin(Star):
         )
 
         self.background_tasks: set[asyncio.Task] = set()
+        self.generation_tracker = GenerationTracker()
         self._generation_semaphore = asyncio.Semaphore(self.max_concurrent_generations)
 
         current_data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
@@ -780,6 +783,7 @@ class GeminiImagePlugin(Star):
                     resolution=resolution,
                     thinking_level=thinking_level,
                     task_id=task_id,
+                    user_id=user_id,
                     session_subject_id=rate_limit_subject_id,
                     rate_limit_subject_id=(
                         rate_limit_subject_id if rate_limit_enabled else None
@@ -825,6 +829,32 @@ class GeminiImagePlugin(Star):
             f"正在执行: {snapshot['pending']}\n"
             f"高清生图（{hd_resolution}）每次消耗 {hd_cost} 次额度"
         )
+
+    @filter.command("取消生图")
+    async def cancel_generation_command(self, event: AstrMessageEvent):
+        """取消自己在当前会话里还没生成出图片的生图任务，并退回额度"""
+        user_id = self._get_event_user_id(event)
+        result = await self.generation_tracker.cancel(event.unified_msg_origin, user_id)
+        lines = []
+        if result.cancelled:
+            count = len(result.cancelled)
+            refund = sum(entry.quota_cost for entry in result.cancelled)
+            text = (
+                "✅ 已取消生图任务" if count == 1 else f"✅ 已取消 {count} 个生图任务"
+            )
+            if refund:
+                text += f"，{refund} 次额度已退回"
+            lines.append(text)
+            task_ids = ", ".join(entry.task_id for entry in result.cancelled)
+            logger.info(f"[Gemini Image] 用户取消了生图任务 [{task_ids}]")
+        if result.generated:
+            text = "❌ 图片已经生成好了，无法取消"
+            if any(entry.quota_cost for entry in result.generated):
+                text += "，额度不能退回"
+            lines.append(text)
+        if not lines:
+            lines.append("ℹ️ 你当前没有正在进行的生图任务")
+        yield event.plain_result("\n".join(lines))
 
     async def _fetch_images_from_event(
         self, event: AstrMessageEvent
@@ -1118,6 +1148,7 @@ class GeminiImagePlugin(Star):
         resolution: str = "1K",
         thinking_level: str | None = None,
         task_id: str | None = None,
+        user_id: str = "",
         session_subject_id: str | None = None,
         rate_limit_subject_id: str | None = None,
         rate_limit_request_id: str | None = None,
@@ -1139,7 +1170,13 @@ class GeminiImagePlugin(Star):
         if thinking_level == "默认":
             final_thinking_level = None
 
+        # 登记任务，图片生成出来之前可以用“取消生图”取消并退回额度
+        refundable = bool(rate_limit_subject_id and rate_limit_request_id)
+        self.generation_tracker.start(
+            task_id, unified_msg_origin, user_id, quota_cost if refundable else 0
+        )
         rate_limit_recorded = False
+        image_sent = False
         try:
             # 只在生成时占用并发名额，发送图片（可能要重试）不占用
             async with self._generation_semaphore:
@@ -1160,6 +1197,8 @@ class GeminiImagePlugin(Star):
                         else None
                     ),
                 )
+                if results and not error:
+                    self.generation_tracker.mark_generated(task_id)
 
             if error:
                 await self.context.send_message(
@@ -1222,6 +1261,7 @@ class GeminiImagePlugin(Star):
                     ),
                 )
                 return
+            image_sent = True
 
             if session_subject_id:
                 self._record_session_success(session_subject_id)
@@ -1242,6 +1282,7 @@ class GeminiImagePlugin(Star):
                 ),
             )
         finally:
+            self.generation_tracker.finish(task_id, sent=image_sent)
             if (
                 not rate_limit_recorded
                 and rate_limit_subject_id

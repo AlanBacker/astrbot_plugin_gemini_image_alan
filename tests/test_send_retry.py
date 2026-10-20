@@ -9,6 +9,8 @@ import types
 import unittest
 from pathlib import Path
 
+from generation_tasks import GenerationTracker
+
 SEND_FAILED_TEXT = "❌ 图片已生成，但发送失败（可能是网络问题），请稍后重试"
 UNEXPECTED_ERROR_TEXT = (
     "❌ 生成过程中出现意外错误，请稍后再试；一直出现的话请联系管理员查看后台日志"
@@ -120,6 +122,7 @@ class SendRetryTests(unittest.IsolatedAsyncioTestCase):
 
         self.quota_note = None
         plugin.generator = FakeGenerator()
+        plugin.generation_tracker = GenerationTracker()
         plugin._format_remaining_quota = quota_note
         plugin.context = FakeContext()
         plugin._finish_rate_limit_request = finish
@@ -228,6 +231,93 @@ class SendRetryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.sent, [("text", UNEXPECTED_ERROR_TEXT)])
         self.assertEqual(self.finished, [False])
+
+
+class CancelGenerationTests(unittest.IsolatedAsyncioTestCase):
+    """在真实的生图流程里取消任务"""
+
+    make_plugin = SendRetryTests.make_plugin
+
+    async def start_task(self, plugin):
+        task = asyncio.create_task(
+            plugin._generate_and_send_image_async(
+                "画猫",
+                "qq:GroupMessage:1",
+                task_id="t1",
+                user_id="u1",
+                session_subject_id="group:1",
+                rate_limit_subject_id="group:1",
+                rate_limit_request_id="t1",
+                quota_cost=2,
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return task
+
+    async def test_cancel_while_generating_refunds_quota(self):
+        plugin = self.make_plugin(image_failures=0)
+        never = asyncio.Event()
+
+        async def slow_generate(**kwargs):
+            await never.wait()
+
+        plugin.generator.generate_image = slow_generate
+        task = await self.start_task(plugin)
+
+        # 别人和别的会话取消不了这个任务
+        result = await plugin.generation_tracker.cancel("qq:GroupMessage:1", "u2")
+        self.assertEqual((result.cancelled, result.generated), ([], []))
+        result = await plugin.generation_tracker.cancel("qq:FriendMessage:u1", "u1")
+        self.assertEqual((result.cancelled, result.generated), ([], []))
+
+        result = await plugin.generation_tracker.cancel("qq:GroupMessage:1", "u1")
+
+        self.assertEqual([entry.quota_cost for entry in result.cancelled], [2])
+        self.assertTrue(task.cancelled())
+        # 额度退回、不发任何消息、不再占用并发名额
+        self.assertEqual(self.finished, [False])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.recorded, [])
+        self.assertFalse(plugin._generation_semaphore.locked())
+        result = await plugin.generation_tracker.cancel("qq:GroupMessage:1", "u1")
+        self.assertEqual((result.cancelled, result.generated), ([], []))
+
+    async def test_cancel_after_image_generated_does_not_refund(self):
+        plugin = self.make_plugin(image_failures=0)
+        release = asyncio.Event()
+        send_image = plugin.context.send_message
+
+        async def slow_send(origin, chain):
+            await release.wait()
+            await send_image(origin, chain)
+
+        plugin.context.send_message = slow_send
+        task = await self.start_task(plugin)
+
+        # 图片已生成、正在发送
+        result = await plugin.generation_tracker.cancel("qq:GroupMessage:1", "u1")
+        self.assertEqual(result.cancelled, [])
+        self.assertEqual([entry.task_id for entry in result.generated], ["t1"])
+        self.assertFalse(task.done())
+
+        release.set()
+        await task
+        self.assertEqual([kind for kind, _ in self.sent], ["image"])
+        self.assertEqual(self.finished, [True])
+
+        # 刚发送成功时取消，也提示已生成
+        result = await plugin.generation_tracker.cancel("qq:GroupMessage:1", "u1")
+        self.assertEqual([entry.task_id for entry in result.generated], ["t1"])
+
+    async def test_failed_generation_is_not_kept(self):
+        plugin = self.make_plugin(image_failures=0)
+        plugin.generator.result = (None, "服务器繁忙", [])
+
+        await (await self.start_task(plugin))
+
+        result = await plugin.generation_tracker.cancel("qq:GroupMessage:1", "u1")
+        self.assertEqual((result.cancelled, result.generated), ([], []))
 
 
 if __name__ == "__main__":
