@@ -284,6 +284,7 @@ class GeminiImagePlugin(Star):
             safety_settings=self.safety_settings,
             search_types=self.SEARCH_GROUNDING_MODES.get(self.search_grounding, ()),
             rotate_retry=self.rotate_retry,
+            system_prompt=self.system_prompt,
         )
 
         self.background_tasks: set[asyncio.Task] = set()
@@ -338,6 +339,7 @@ class GeminiImagePlugin(Star):
         self.default_aspect_ratio = generate_config.get("default_aspect_ratio", "1:1")
         self.default_resolution = generate_config.get("default_resolution", "1K")
         self.thinking_level = generate_config.get("thinking_level", "默认")
+        self.system_prompt = str(generate_config.get("system_prompt") or "").strip()
         self.search_grounding = generate_config.get("search_grounding", "关闭")
         self.show_grounding_sources = self._as_bool(
             generate_config.get("show_grounding_sources", True), default=True

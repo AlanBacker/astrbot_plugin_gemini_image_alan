@@ -77,6 +77,12 @@ MODERATION_KEYWORDS = (
     "违规",
     "敏感",
 )
+# 模型不支持系统指令时接口返回的错误（例如 Gemini 2.0 生图模型）
+SYSTEM_PROMPT_UNSUPPORTED_KEYWORDS = (
+    "developer instruction is not enabled",
+    "system instruction is not supported",
+    "system instructions are not supported",
+)
 
 SAFETY_BLOCKED_MESSAGE = "内容没有通过安全审核，换个描述或图片再试试"
 
@@ -97,6 +103,8 @@ def describe_http_error(status: int, text: str = "") -> str:
         return "生图服务器所在地区不支持使用 Gemini，请联系管理员更换代理或接口地址"
     if status == 401 or "api key not valid" in lowered or "api_key_invalid" in lowered:
         return "API Key 无效，请联系管理员检查插件配置"
+    if any(keyword in lowered for keyword in SYSTEM_PROMPT_UNSUPPORTED_KEYWORDS):
+        return "当前模型不支持系统提示词，请联系管理员清空插件配置里的「系统提示词」"
     if any(keyword in lowered for keyword in MODERATION_KEYWORDS):
         return SAFETY_BLOCKED_MESSAGE
     if status == 403:
@@ -162,6 +170,7 @@ class GeminiImageGenerator:
         safety_settings: str = "BLOCK_NONE",
         search_types: tuple[str, ...] = (),
         rotate_retry: bool = True,
+        system_prompt: str = "",
     ):
         self.api_keys = api_keys if api_keys else []
         self.current_key_index = 0
@@ -174,6 +183,8 @@ class GeminiImageGenerator:
         self.safety_settings = safety_settings
         self.search_types = tuple(search_types)
         self.rotate_retry = rotate_retry
+        # 每次生图都作为系统指令发给模型，留空则不发送
+        self.system_prompt = (system_prompt or "").strip()
         self._session: aiohttp.ClientSession | None = None
 
     def _get_current_api_key(self) -> str:
@@ -603,6 +614,12 @@ class GeminiImageGenerator:
             logger.error(f"[Gemini Image] {prefix}OpenAI 生成失败: {e!r}")
             return None, describe_request_error(e)
 
+    def _with_system_message(self, messages: list[dict]) -> list[dict]:
+        """OpenAI 格式的接口：配置了系统提示词时放在消息最前面"""
+        if not self.system_prompt:
+            return messages
+        return [{"role": "system", "content": self.system_prompt}, *messages]
+
     def _build_openai_chat_payload(
         self,
         prompt: str,
@@ -626,7 +643,9 @@ class GeminiImageGenerator:
 
         payload = {
             "model": self.model,
-            "messages": [{"role": "user", "content": message_content}],
+            "messages": self._with_system_message(
+                [{"role": "user", "content": message_content}]
+            ),
             "modalities": ["image", "text"],
             "stream": False,
         }
@@ -906,7 +925,9 @@ class GeminiImageGenerator:
 
         payload = {
             "model": self.model,
-            "messages": [{"role": "user", "content": message_content}],
+            "messages": self._with_system_message(
+                [{"role": "user", "content": message_content}]
+            ),
             "stream": False,
         }
 
@@ -1031,6 +1052,8 @@ class GeminiImageGenerator:
             "generationConfig": generation_config,
             "safetySettings": safety_settings,
         }
+        if self.system_prompt:
+            payload["systemInstruction"] = {"parts": [{"text": self.system_prompt}]}
 
         if search_types:
             # 只开网页搜索时不传 searchTypes，兼容只支持网页搜索的模型

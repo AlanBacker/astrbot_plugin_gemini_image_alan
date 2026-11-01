@@ -155,6 +155,12 @@
           "high"
         ]
       },
+      "system_prompt": {
+        "description": "系统提示词",
+        "type": "text",
+        "hint": "每次生图都会作为系统指令发给模型（Gemini 接口用 systemInstruction，OpenAI 兼容和 zai 接口用 system 消息），可以用来统一画风、规定不能画的内容等，对 /生图、/高清生图 和对话中让 AI 画的图都生效。留空则不发送。部分模型（如 Gemini 2.0 生图模型）不支持系统指令，填写后如果生图一直失败，请清空此项",
+        "default": ""
+      },
       "search_grounding": {
         "description": "联网搜索",
         "hint": "开启后模型可借助 Google 搜索,按实时信息或真实物品的样子生图(如天气、新闻、地标、商品)。网页搜索支持 Gemini 3 系列和 Nano Banana 2.1;图片搜索仅支持 Nano Banana 2.1 和 Gemini 3.1 Flash Image,且不能用于搜索人物。用到搜索时会在图片后附上参考来源链接(图片搜索要求必须展示)。仅 gemini 接口支持,搜索可能额外计费",

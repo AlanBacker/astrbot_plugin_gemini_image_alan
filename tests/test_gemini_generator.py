@@ -48,6 +48,7 @@ def make_generator(
     api_type: str = "gemini",
     search_types: tuple[str, ...] = (),
     rotate_retry: bool = True,
+    system_prompt: str = "",
 ) -> GeminiImageGenerator:
     return GeminiImageGenerator(
         api_keys=["key"],
@@ -56,6 +57,7 @@ def make_generator(
         api_type=api_type,
         search_types=search_types,
         rotate_retry=rotate_retry,
+        system_prompt=system_prompt,
     )
 
 
@@ -597,6 +599,94 @@ class RotateRetryTests(unittest.IsolatedAsyncioTestCase):
             "rotate_retry=self.rotate_retry",
             [ast.unparse(k) for k in calls[0].keywords],
         )
+
+
+class SystemPromptTests(unittest.TestCase):
+    PROMPT = "统一使用水彩画风，不要出现文字"
+
+    def test_gemini_payload_sends_system_instruction(self):
+        generator = make_generator(
+            "gemini-nano-banana-2.1", system_prompt=f"  {self.PROMPT}\n"
+        )
+        payload = generator._build_gemini_payload("cat", [], "1:1", "1K")
+        self.assertEqual(
+            payload["systemInstruction"], {"parts": [{"text": self.PROMPT}]}
+        )
+        # 用户的提示词不受影响
+        self.assertEqual(payload["contents"], [{"parts": [{"text": "cat"}]}])
+
+    def test_empty_system_prompt_is_not_sent(self):
+        for value in ("", "  \n ", None):
+            with self.subTest(value=value):
+                generator = make_generator(
+                    "gemini-nano-banana-2.1", system_prompt=value
+                )
+                payload = generator._build_gemini_payload("cat", [], "1:1", "1K")
+                self.assertNotIn("systemInstruction", payload)
+                for api_type, build in (
+                    ("openai", "_build_openai_chat_payload"),
+                    ("zai", "_build_zai_payload"),
+                ):
+                    generator.api_type = api_type
+                    payload = getattr(generator, build)("cat", None, "1:1", "1K")
+                    self.assertEqual([m["role"] for m in payload["messages"]], ["user"])
+
+    def test_openai_format_payloads_put_system_message_first(self):
+        for api_type, build in (
+            ("openai", "_build_openai_chat_payload"),
+            ("zai", "_build_zai_payload"),
+        ):
+            with self.subTest(api_type=api_type):
+                generator = make_generator(
+                    "gemini-nano-banana-2.1",
+                    api_type=api_type,
+                    system_prompt=self.PROMPT,
+                )
+                payload = getattr(generator, build)(
+                    "cat", [(b"img", "image/png")], "1:1", "1K"
+                )
+                messages = payload["messages"]
+                self.assertEqual(
+                    messages[0], {"role": "system", "content": self.PROMPT}
+                )
+                self.assertEqual(messages[1]["role"], "user")
+                self.assertEqual(
+                    [part["type"] for part in messages[1]["content"]],
+                    ["text", "image_url"],
+                )
+
+    def test_option_is_read_from_config_and_passed_to_generator(self):
+        schema = json.loads(Path("_conf_schema.json").read_text(encoding="utf-8-sig"))
+        option = schema["generate_config"]["items"]["system_prompt"]
+        self.assertEqual(option["type"], "text")
+        self.assertEqual(option["default"], "")
+
+        module = ast.parse(Path("main.py").read_text(encoding="utf-8"))
+        call = next(
+            node
+            for node in ast.walk(module)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "GeminiImageGenerator"
+        )
+        self.assertIn(
+            "system_prompt=self.system_prompt",
+            [ast.unparse(k) for k in call.keywords],
+        )
+        assignment = next(
+            node
+            for node in ast.walk(module)
+            if isinstance(node, ast.Assign)
+            and ast.unparse(node.targets[0]) == "self.system_prompt"
+        )
+        self.assertIn("generate_config.get('system_prompt')", ast.unparse(assignment))
+
+    def test_unsupported_model_error_is_explained(self):
+        text = (
+            '{"error": {"code": 400, "message": "Developer instruction is not '
+            'enabled for models/gemini-2.0-flash-exp-image-generation"}}'
+        )
+        self.assertIn("不支持系统提示词", describe_http_error(400, text))
 
 
 class ErrorMessageTests(unittest.IsolatedAsyncioTestCase):
