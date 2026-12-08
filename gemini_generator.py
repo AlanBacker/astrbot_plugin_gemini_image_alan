@@ -18,6 +18,7 @@ from astrbot.api import logger
 
 # 支持调节思考等级的模型（按名称片段匹配），值为该模型可用的等级
 THINKING_LEVEL_MODELS = {
+    "nano-banana-3": ("minimal", "medium", "high"),
     "nano-banana-2.1": ("minimal", "medium", "high"),
     "gemini-3.1-flash-lite-image": ("minimal", "high"),
     "gemini-3.1-flash-image": ("minimal", "high"),
@@ -43,7 +44,11 @@ def get_supported_search_types(model: str) -> tuple[str, ...]:
     model = model.lower()
     if "lite" in model:
         return ()
-    if "nano-banana-2" in model or "gemini-3.1-flash-image" in model:
+    if (
+        "nano-banana-2" in model
+        or "nano-banana-3" in model
+        or "gemini-3.1-flash-image" in model
+    ):
         return ("web", "image")
     if "gemini-3" in model or "nano-banana-pro" in model:
         return ("web",)
@@ -169,7 +174,7 @@ class GeminiImageGenerator:
         proxy: str | None = None,
         safety_settings: str = "BLOCK_NONE",
         search_types: tuple[str, ...] = (),
-        rotate_retry: bool = True,
+        rotate_retry_angles: tuple[int, ...] = (180, 90),
         system_prompt: str = "",
     ):
         self.api_keys = api_keys if api_keys else []
@@ -182,7 +187,8 @@ class GeminiImageGenerator:
         self.proxy = proxy
         self.safety_settings = safety_settings
         self.search_types = tuple(search_types)
-        self.rotate_retry = rotate_retry
+        # 常规重试都失败后要尝试的旋转角度（取自 ROTATE_RETRY_STEPS），为空时不做旋转重试
+        self.rotate_retry_angles = tuple(rotate_retry_angles)
         # 每次生图都作为系统指令发给模型，留空则不发送
         self.system_prompt = (system_prompt or "").strip()
         self._session: aiohttp.ClientSession | None = None
@@ -332,9 +338,11 @@ class GeminiImageGenerator:
             return result
         last_error = result[1]
 
-        # 常规重试全部失败时，依次把原参考图旋转 180 度、90 度各再试同样次数，成功后把结果转回来
-        if self.rotate_retry and converted_images:
+        # 常规重试全部失败时，依次把原参考图旋转已开启的角度（180 度、90 度）各再试同样次数，成功后把结果转回来
+        if self.rotate_retry_angles and converted_images:
             for angle, transpose, restore in ROTATE_RETRY_STEPS:
+                if angle not in self.rotate_retry_angles:
+                    continue
                 rotated_images = await asyncio.to_thread(
                     self._sync_rotate_images, converted_images, transpose, prefix
                 )
@@ -1009,9 +1017,13 @@ class GeminiImageGenerator:
         if aspect_ratio and not images_data:
             image_config["aspectRatio"] = aspect_ratio
 
-        # imageSize 仅 Gemini 3 系列和 Nano Banana 2 系列支持
+        # imageSize 仅 Gemini 3 系列、Nano Banana 2 系列和 Nano Banana 3 支持
         model_name = self.model.lower()
-        if image_size and ("gemini-3" in model_name or "nano-banana-2" in model_name):
+        if image_size and (
+            "gemini-3" in model_name
+            or "nano-banana-2" in model_name
+            or "nano-banana-3" in model_name
+        ):
             image_config["imageSize"] = image_size
 
         if image_config:

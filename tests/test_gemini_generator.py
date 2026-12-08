@@ -47,7 +47,7 @@ def make_generator(
     model: str,
     api_type: str = "gemini",
     search_types: tuple[str, ...] = (),
-    rotate_retry: bool = True,
+    rotate_retry_angles: tuple[int, ...] = (180, 90),
     system_prompt: str = "",
 ) -> GeminiImageGenerator:
     return GeminiImageGenerator(
@@ -56,7 +56,7 @@ def make_generator(
         model=model,
         api_type=api_type,
         search_types=search_types,
-        rotate_retry=rotate_retry,
+        rotate_retry_angles=rotate_retry_angles,
         system_prompt=system_prompt,
     )
 
@@ -89,6 +89,10 @@ def red_corner(image_data: bytes) -> str:
 class ThinkingLevelTests(unittest.TestCase):
     def test_supported_levels_follow_model(self):
         self.assertEqual(
+            get_supported_thinking_levels("gemini-nano-banana-3"),
+            ("minimal", "medium", "high"),
+        )
+        self.assertEqual(
             get_supported_thinking_levels("gemini-nano-banana-2.1"),
             ("minimal", "medium", "high"),
         )
@@ -105,19 +109,24 @@ class ThinkingLevelTests(unittest.TestCase):
             get_supported_thinking_levels("gemini-3-pro-image-preview"), ()
         )
 
-    def test_nano_banana_2_1_payload_contains_thinking_level_and_size(self):
-        generator = make_generator("gemini-nano-banana-2.1")
-        level = generator._resolve_thinking_level("High")
+    def test_nano_banana_payload_contains_thinking_level_and_size(self):
+        for model in ("gemini-nano-banana-2.1", "gemini-nano-banana-3"):
+            with self.subTest(model=model):
+                generator = make_generator(model)
+                level = generator._resolve_thinking_level("High")
 
-        payload = generator._build_gemini_payload("cat", [], "16:9", "2K", level)
+                payload = generator._build_gemini_payload(
+                    "cat", [], "16:9", "2K", level
+                )
 
-        self.assertEqual(
-            payload["generationConfig"]["thinkingConfig"], {"thinkingLevel": "high"}
-        )
-        self.assertEqual(
-            payload["generationConfig"]["imageConfig"],
-            {"aspectRatio": "16:9", "imageSize": "2K"},
-        )
+                self.assertEqual(
+                    payload["generationConfig"]["thinkingConfig"],
+                    {"thinkingLevel": "high"},
+                )
+                self.assertEqual(
+                    payload["generationConfig"]["imageConfig"],
+                    {"aspectRatio": "16:9", "imageSize": "2K"},
+                )
 
     def test_unsupported_level_is_dropped(self):
         generator = make_generator("gemini-3.1-flash-image")
@@ -210,6 +219,9 @@ GROUNDED_RESPONSE = {
 
 class SearchGroundingTests(unittest.IsolatedAsyncioTestCase):
     def test_supported_search_types_follow_model(self):
+        self.assertEqual(
+            get_supported_search_types("gemini-nano-banana-3"), ("web", "image")
+        )
         self.assertEqual(
             get_supported_search_types("gemini-nano-banana-2.1"), ("web", "image")
         )
@@ -417,9 +429,32 @@ class RotateRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(received), 9)
         self.assertEqual(error, "第9次失败")
 
+    async def test_each_rotation_angle_can_be_turned_off(self):
+        # 只开 90 度：常规 3 次后直接把原图旋转 90 度
+        generator, received = self.make_counting_generator(
+            succeed_on=None, rotate_retry_angles=(90,)
+        )
+        _, error, _ = await generator.generate_image(
+            "改成水彩", [(make_marked_png(), "image/png")]
+        )
+        self.assertEqual(len(received), 6)
+        self.assertEqual(error, "第6次失败")
+        self.assertTrue(all(red_corner(r[0][0]) == "右上" for r in received[3:]))
+
+        # 只开 180 度：旋转 180 度那一轮失败后不再试 90 度
+        generator, received = self.make_counting_generator(
+            succeed_on=None, rotate_retry_angles=(180,)
+        )
+        _, error, _ = await generator.generate_image(
+            "改成水彩", [(make_marked_png(), "image/png")]
+        )
+        self.assertEqual(len(received), 6)
+        self.assertEqual(error, "第6次失败")
+        self.assertTrue(all(red_corner(r[0][0]) == "右下" for r in received[3:]))
+
     async def test_no_rotated_retry_when_disabled_or_text_only(self):
         generator, received = self.make_counting_generator(
-            succeed_on=None, rotate_retry=False
+            succeed_on=None, rotate_retry_angles=()
         )
         _, error, _ = await generator.generate_image(
             "改成水彩", [(make_marked_png(), "image/png")]
@@ -478,13 +513,13 @@ class RotateRetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(notified_after, expected)
 
         # 常规重试成功、关闭旋转重试、文生图时都不提醒
-        for succeed_on, rotate_retry, images in (
-            (1, True, [(make_marked_png(), "image/png")]),
-            (None, False, [(make_marked_png(), "image/png")]),
-            (None, True, None),
+        for succeed_on, angles, images in (
+            (1, (180, 90), [(make_marked_png(), "image/png")]),
+            (None, (), [(make_marked_png(), "image/png")]),
+            (None, (180, 90), None),
         ):
             generator, received = self.make_counting_generator(
-                succeed_on=succeed_on, rotate_retry=rotate_retry
+                succeed_on=succeed_on, rotate_retry_angles=angles
             )
             notified_after.clear()
 
@@ -532,20 +567,20 @@ class RotateRetryTests(unittest.IsolatedAsyncioTestCase):
             async def send_message(self, origin, chain):
                 sent.append((origin, chain.text))
 
-        plugin = types.SimpleNamespace(context=FakeContext())
+        plugin = types.SimpleNamespace(context=FakeContext(), rotate_retry_180=True)
         await notify(plugin, "qq:GroupMessage:1", 180)
         await notify(plugin, "qq:GroupMessage:1", 90)
+        # 关闭 180 度时，90 度就是第一轮
+        plugin.rotate_retry_180 = False
+        await notify(plugin, "qq:GroupMessage:1", 90)
+        first = "⚠️ 初次生成失败，正在旋转参考图尝试绕过，请稍候..."
+        again = "⚠️ 旋转后仍未成功，正在换个角度再尝试绕过，请稍候..."
         self.assertEqual(
             sent,
             [
-                (
-                    "qq:GroupMessage:1",
-                    "⚠️ 初次生成失败，正在旋转参考图尝试绕过，请稍候...",
-                ),
-                (
-                    "qq:GroupMessage:1",
-                    "⚠️ 旋转后仍未成功，正在换个角度再尝试绕过，请稍候...",
-                ),
+                ("qq:GroupMessage:1", first),
+                ("qq:GroupMessage:1", again),
+                ("qq:GroupMessage:1", first),
             ],
         )
 
@@ -580,11 +615,12 @@ class RotateRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([arg.arg for arg in keyword.value.body.args.args], ["angle"])
         self.assertIsNone(keyword.value.orelse.value)
 
-    def test_rotate_retry_option_defaults_to_on(self):
+    def test_rotate_retry_options_default_to_on(self):
         schema = json.loads(Path("_conf_schema.json").read_text(encoding="utf-8-sig"))
-        option = schema["generate_config"]["items"]["rotate_retry"]
-        self.assertEqual(option["type"], "bool")
-        self.assertIs(option["default"], True)
+        for key in ("rotate_retry", "rotate_retry_180", "rotate_retry_90"):
+            option = schema["generate_config"]["items"][key]
+            self.assertEqual(option["type"], "bool")
+            self.assertIs(option["default"], True)
 
         module = ast.parse(Path("main.py").read_text(encoding="utf-8"))
         calls = [
@@ -595,10 +631,25 @@ class RotateRetryTests(unittest.IsolatedAsyncioTestCase):
             and node.func.id == "GeminiImageGenerator"
         ]
         self.assertEqual(len(calls), 1)
-        self.assertIn(
-            "rotate_retry=self.rotate_retry",
-            [ast.unparse(k) for k in calls[0].keywords],
+        angles_expr = next(
+            k.value for k in calls[0].keywords if k.arg == "rotate_retry_angles"
         )
+        code = compile(ast.Expression(body=angles_expr), "<angles>", "eval")
+        # (总开关, 180度, 90度) -> 生成器收到的旋转角度
+        for flags, expected in (
+            ((True, True, True), (180, 90)),
+            ((True, False, True), (90,)),
+            ((True, True, False), (180,)),
+            ((True, False, False), ()),
+            ((False, True, True), ()),
+        ):
+            plugin = types.SimpleNamespace(
+                rotate_retry=flags[0],
+                rotate_retry_180=flags[1],
+                rotate_retry_90=flags[2],
+            )
+            with self.subTest(flags=flags):
+                self.assertEqual(eval(code, {"self": plugin}), expected)
 
 
 class SystemPromptTests(unittest.TestCase):

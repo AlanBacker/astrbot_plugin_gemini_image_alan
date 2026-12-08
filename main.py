@@ -70,7 +70,7 @@ class GeminiImageGenerationTool(FunctionTool[AstrAgentContext]):
                 },
                 "resolution": {
                     "type": "string",
-                    "description": "图片分辨率，仅 Gemini 3 系列(nano banana pro)和 nano banana 2.1 模型支持",
+                    "description": "图片分辨率，仅 Gemini 3 系列(nano banana pro)、nano banana 2.1 和 nano banana 3 模型支持",
                     "enum": ["1K", "2K", "4K"],
                 },
                 "avatar_references": {
@@ -249,6 +249,7 @@ class GeminiImagePlugin(Star):
         "gemini-3-pro-image-preview",
         "gemini-3.1-flash-image",
         "gemini-nano-banana-2.1",
+        "gemini-nano-banana-3",
     ]
 
     # 联网搜索选项对应的搜索类型
@@ -283,7 +284,17 @@ class GeminiImagePlugin(Star):
             proxy=self.proxy,
             safety_settings=self.safety_settings,
             search_types=self.SEARCH_GROUNDING_MODES.get(self.search_grounding, ()),
-            rotate_retry=self.rotate_retry,
+            # 总开关关闭时不做旋转重试，开启时只试单独开启的角度
+            rotate_retry_angles=tuple(
+                angle
+                for angle, enabled in (
+                    (180, self.rotate_retry_180),
+                    (90, self.rotate_retry_90),
+                )
+                if enabled
+            )
+            if self.rotate_retry
+            else (),
             system_prompt=self.system_prompt,
         )
 
@@ -347,6 +358,12 @@ class GeminiImagePlugin(Star):
         self.max_retry_attempts = generate_config.get("max_retry_attempts", 3)
         self.rotate_retry = self._as_bool(
             generate_config.get("rotate_retry", True), default=True
+        )
+        self.rotate_retry_180 = self._as_bool(
+            generate_config.get("rotate_retry_180", True), default=True
+        )
+        self.rotate_retry_90 = self._as_bool(
+            generate_config.get("rotate_retry_90", True), default=True
         )
         self.notify_rotate_retry = self._as_bool(
             generate_config.get("notify_rotate_retry", True), default=True
@@ -1111,8 +1128,8 @@ class GeminiImagePlugin(Star):
         return "\n".join(lines)
 
     async def _notify_rotate_retry(self, unified_msg_origin: str, angle: int):
-        """提醒用户生成失败，正在旋转参考图尝试绕过；180 度是第一轮，之后换角度再试"""
-        if angle == 180:
+        """提醒用户生成失败，正在旋转参考图尝试绕过；180 度是第一轮（关闭 180 度时 90 度就是第一轮），之后换角度再试"""
+        if angle == 180 or not self.rotate_retry_180:
             text = "⚠️ 初次生成失败，正在旋转参考图尝试绕过，请稍候..."
         else:
             text = "⚠️ 旋转后仍未成功，正在换个角度再尝试绕过，请稍候..."

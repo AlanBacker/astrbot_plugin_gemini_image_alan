@@ -63,6 +63,7 @@
           "gemini-3-pro-image-preview",
           "gemini-3.1-flash-image",
           "gemini-nano-banana-2.1",
+          "gemini-nano-banana-3",
           "自定义模型"
         ]
       },
@@ -117,7 +118,7 @@
       },
       "default_resolution": {
         "description": "默认分辨率",
-        "hint": "使用“生图”指令时默认使用的图片分辨率（“高清生图”指令另有设置）,仅 Gemini 3 系列和 Nano Banana 2.1 模型支持",
+        "hint": "使用“生图”指令时默认使用的图片分辨率（“高清生图”指令另有设置）,仅 Gemini 3 系列、Nano Banana 2.1 和 Nano Banana 3 模型支持",
         "type": "string",
         "default": "1K",
         "options": [
@@ -128,7 +129,7 @@
       },
       "hd_resolution": {
         "description": "高清生图分辨率",
-        "hint": "“高清生图”指令使用的分辨率（会覆盖预设里的分辨率）,仅 Gemini 3 系列和 Nano Banana 2.1 模型支持",
+        "hint": "“高清生图”指令使用的分辨率（会覆盖预设里的分辨率）,仅 Gemini 3 系列、Nano Banana 2.1 和 Nano Banana 3 模型支持",
         "type": "string",
         "default": "2K",
         "options": [
@@ -145,7 +146,7 @@
       },
       "thinking_level": {
         "description": "思考等级",
-        "hint": "控制生图前的思考深度,等级越高构图和文字越准确,但耗时和费用越高(思考 token 计费)。Nano Banana 2.1 支持 minimal/medium/high(默认 medium);Gemini 3.1 Flash Image 支持 minimal/high(默认 minimal);其他模型会忽略此项。'默认' 表示使用模型自身的默认等级。zai 接口不支持",
+        "hint": "控制生图前的思考深度,等级越高构图和文字越准确,但耗时和费用越高(思考 token 计费)。Nano Banana 3 和 Nano Banana 2.1 支持 minimal/medium/high(默认 medium);Gemini 3.1 Flash Image 支持 minimal/high(默认 minimal);其他模型会忽略此项。'默认' 表示使用模型自身的默认等级。zai 接口不支持",
         "type": "string",
         "default": "默认",
         "options": [
@@ -163,7 +164,7 @@
       },
       "search_grounding": {
         "description": "联网搜索",
-        "hint": "开启后模型可借助 Google 搜索,按实时信息或真实物品的样子生图(如天气、新闻、地标、商品)。网页搜索支持 Gemini 3 系列和 Nano Banana 2.1;图片搜索仅支持 Nano Banana 2.1 和 Gemini 3.1 Flash Image,且不能用于搜索人物。用到搜索时会在图片后附上参考来源链接(图片搜索要求必须展示)。仅 gemini 接口支持,搜索可能额外计费",
+        "hint": "开启后模型可借助 Google 搜索,按实时信息或真实物品的样子生图(如天气、新闻、地标、商品)。网页搜索支持 Gemini 3 系列、Nano Banana 2.1 和 Nano Banana 3;图片搜索仅支持 Nano Banana 3、Nano Banana 2.1 和 Gemini 3.1 Flash Image,且不能用于搜索人物。用到搜索时会在图片后附上参考来源链接(图片搜索要求必须展示)。仅 gemini 接口支持,搜索可能额外计费",
         "type": "string",
         "default": "关闭",
         "options": [
@@ -229,13 +230,25 @@
       },
       "rotate_retry": {
         "description": "失败后旋转参考图重试",
-        "hint": "图生图按上面的次数重试都失败后，先把参考图旋转180度、仍失败再把原图旋转90度，各重试同样次数，成功后把生成的图片转回正向。文生图（没有参考图）时不生效",
+        "hint": "旋转重试的总开关。图生图按上面的次数重试都失败后，先把参考图旋转180度、仍失败再把原图旋转90度，各重试同样次数，成功后把生成的图片转回正向；180度和90度可用下面两个开关分别关闭。文生图（没有参考图）时不生效",
+        "type": "bool",
+        "default": true
+      },
+      "rotate_retry_180": {
+        "description": "旋转180度重试",
+        "hint": "常规重试都失败后，把参考图旋转180度再重试同样次数。关闭后跳过这一轮，直接进行90度重试（若已开启）。需开启“失败后旋转参考图重试”",
+        "type": "bool",
+        "default": true
+      },
+      "rotate_retry_90": {
+        "description": "旋转90度重试",
+        "hint": "前面的重试都失败后，把原参考图旋转90度再重试同样次数。关闭后不做这一轮。需开启“失败后旋转参考图重试”",
         "type": "bool",
         "default": true
       },
       "notify_rotate_retry": {
         "description": "旋转重试时提醒用户",
-        "hint": "每轮旋转参考图重试（180度、90度）开始前，各发一条消息告诉用户生成失败、正在尝试绕过。需开启“失败后旋转参考图重试”",
+        "hint": "每轮旋转参考图重试（180度、90度中已开启的）开始前，各发一条消息告诉用户生成失败、正在尝试绕过。需开启“失败后旋转参考图重试”",
         "type": "bool",
         "default": true
       }
