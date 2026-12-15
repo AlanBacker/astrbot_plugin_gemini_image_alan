@@ -328,8 +328,10 @@ class GeminiImageGenerator:
                 )
                 converted_images.append((converted_data, converted_mime))
 
-        if self.relay_url:
-            relay_images = await self._generate_via_relay(
+        # 中继连不上或超时后，后面的旋转重试就不再找它
+        use_relay = bool(self.relay_url)
+        if use_relay:
+            relay_images, use_relay = await self._generate_via_relay(
                 prompt, converted_images, aspect_ratio, image_size, prefix
             )
             if relay_images:
@@ -369,6 +371,16 @@ class GeminiImageGenerator:
                 )
                 if on_rotate_retry:
                     await on_rotate_retry(angle)
+                # 旋转后的参考图同样先交给中继
+                if use_relay:
+                    relay_images, use_relay = await self._generate_via_relay(
+                        prompt, rotated_images, aspect_ratio, image_size, prefix
+                    )
+                    if relay_images:
+                        images = await asyncio.to_thread(
+                            self._sync_rotate_results, relay_images, restore, prefix
+                        )
+                        return images, None, []
                 await self._wait_before_retry(self.max_retry_attempts - 1)
                 result = await self._generate_with_retries(
                     prompt,
@@ -396,12 +408,16 @@ class GeminiImageGenerator:
         aspect_ratio: str | None,
         image_size: str | None,
         prefix: str,
-    ) -> list[bytes] | None:
-        """把生图请求交给外部中继，出图就返回图片，否则返回 None 由调用方改走 API
+    ) -> tuple[list[bytes] | None, bool]:
+        """把生图请求交给外部中继
 
         中继协议：POST {relay_url}/generate，请求体为
         {prompt, images: [{mime_type, data(base64)}], aspect_ratio, image_size, timeout}，
         成功返回 200 和 {images: [{mime_type, data(base64)}]}，其他状态码带 {error} 表示没出图。
+
+        Returns:
+            (图片列表, 中继是否有回应)。没出图时图片为 None，由调用方改走 API；
+            连不上、超时或回复无法解析时第二项为 False，同一任务后面的重试不再找中继。
         """
         payload = {
             "prompt": prompt,
@@ -433,7 +449,7 @@ class GeminiImageGenerator:
                 logger.info(
                     f"[Gemini Image] {prefix}中继没有出图（HTTP {resp.status}：{str(reason)[:200]}），改走 API"
                 )
-                return None
+                return None, True
             images = [
                 base64.b64decode(item["data"])
                 for item in json.loads(text).get("images") or []
@@ -449,12 +465,12 @@ class GeminiImageGenerator:
             logger.info(
                 f"[Gemini Image] {prefix}中继不可用（{type(e).__name__}：{e}），改走 API"
             )
-            return None
+            return None, False
         if not images:
             logger.info(f"[Gemini Image] {prefix}中继没有返回图片，改走 API")
-            return None
+            return None, True
         logger.info(f"[Gemini Image] {prefix}已通过中继生成 {len(images)} 张图片")
-        return images
+        return images, True
 
     async def _generate_with_retries(
         self,

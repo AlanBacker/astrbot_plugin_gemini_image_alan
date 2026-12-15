@@ -896,8 +896,11 @@ class ErrorMessageTests(unittest.IsolatedAsyncioTestCase):
 class RelayTests(unittest.IsolatedAsyncioTestCase):
     """先走外部中继，中继没出图时改走 API"""
 
-    def start_relay(self, status: int, body: dict) -> str:
-        """起一个本地中继，按给定状态码和内容回复，并记下收到的请求"""
+    def start_relay(self, status: int, body: dict, reply=None) -> str:
+        """起一个本地中继，按给定状态码和内容回复，并记下收到的请求
+
+        reply: 可选，按 (第几次请求, 请求体) 返回 (状态码, 内容)，每次回复不同时使用
+        """
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
 
@@ -909,15 +912,13 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
-                received.append(
-                    (
-                        self.path,
-                        self.headers.get("Authorization"),
-                        json.loads(self.rfile.read(length)),
-                    )
+                payload = json.loads(self.rfile.read(length))
+                received.append((self.path, self.headers.get("Authorization"), payload))
+                code, content = (
+                    reply(len(received), payload) if reply else (status, body)
                 )
-                data = json.dumps(body).encode()
-                self.send_response(status)
+                data = json.dumps(content).encode()
+                self.send_response(code)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -977,6 +978,64 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual((images, error), ([b"api-image"], None))
             self.assertEqual(self.api_calls, ["画只猫"])
+
+    def make_api_always_fail(self, generator):
+        """API 每次都失败，重试也不等待，用来走到旋转重试"""
+
+        async def fail_try(prompt, images_data, *args):
+            self.api_calls.append(images_data)
+            return None, "被拦截", []
+
+        async def no_wait(attempt):
+            return None
+
+        generator._try_generate_with_current_key = fail_try
+        generator._wait_before_retry = no_wait
+
+    async def test_rotated_retry_goes_to_relay_first(self):
+        def reply(count, payload):
+            if count == 1:
+                return 502, {"error": "no image generated in response"}
+            # 第二次收到旋转后的参考图，原样当作生成结果还回去
+            return 200, {"images": [payload["images"][0]]}
+
+        url = self.start_relay(0, {}, reply)
+        generator = self.make_relay_generator(url)
+        self.make_api_always_fail(generator)
+
+        images, error, _ = await generator.generate_image(
+            "改成水彩", [(make_marked_png(), "image/png")]
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual(len(self.received), 2)
+        rotated = base64.b64decode(self.received[1][2]["images"][0]["data"])
+        self.assertEqual(red_corner(rotated), "右下")
+        # 原图先在 API 上试满一轮，旋转后才再交给中继
+        self.assertEqual(len(self.api_calls), 3)
+        # 中继画出的图同样转回原方向
+        self.assertEqual(red_corner(images[0]), "左上")
+
+    async def test_unreachable_relay_is_skipped_on_rotated_retries(self):
+        generator = self.make_relay_generator("http://127.0.0.1:9")
+        self.make_api_always_fail(generator)
+        relay_calls = []
+        original = generator._generate_via_relay
+
+        async def counting_relay(*args):
+            relay_calls.append(args)
+            return await original(*args)
+
+        generator._generate_via_relay = counting_relay
+
+        images, error, _ = await generator.generate_image(
+            "改成水彩", [(make_marked_png(), "image/png")]
+        )
+
+        self.assertIsNone(images)
+        self.assertEqual(error, "被拦截")
+        self.assertEqual(len(relay_calls), 1)
+        self.assertEqual(len(self.api_calls), 9)
 
 
 if __name__ == "__main__":
