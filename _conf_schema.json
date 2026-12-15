@@ -254,6 +254,37 @@
       }
     }
   },
+  "relay_config": {
+    "description": "外部中继",
+    "hint": "把生图请求先交给另一台机器上的中继服务出图，中继没出图时自动改走上面配置的 API。协议见 README 的“外部中继”一节",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "优先走外部中继",
+        "hint": "开启并填写中继地址后，每次生图先发给中继；中继没出图、超时、额度用完或连不上时，自动改走上面配置的 API。中继只收到提示词、参考图、比例和分辨率，系统提示词、思考等级和联网搜索只在走 API 时生效",
+        "type": "bool",
+        "default": false
+      },
+      "url": {
+        "description": "中继地址",
+        "hint": "例如 http://10.0.0.2:8765，插件会请求 {中继地址}/generate",
+        "type": "string",
+        "default": ""
+      },
+      "token": {
+        "description": "中继令牌",
+        "hint": "以 Authorization: Bearer 请求头发给中继，留空则不发送",
+        "type": "string",
+        "default": ""
+      },
+      "timeout": {
+        "description": "中继超时（秒）",
+        "hint": "等中继出图的最长时间，超时后改走 API",
+        "type": "int",
+        "default": 180
+      }
+    }
+  },
   "presets": {
     "description": "预设提示词",
     "hint": "预定义的图片生成提示词模板,格式为 '名称:提示词',每行一个预设。使用 /生图 <预设名称> 快速生成图片",

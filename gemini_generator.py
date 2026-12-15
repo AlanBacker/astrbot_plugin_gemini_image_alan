@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re
 from collections.abc import Awaitable, Callable
 from io import BytesIO
@@ -176,6 +177,9 @@ class GeminiImageGenerator:
         search_types: tuple[str, ...] = (),
         rotate_retry_angles: tuple[int, ...] = (180, 90),
         system_prompt: str = "",
+        relay_url: str = "",
+        relay_token: str = "",
+        relay_timeout: int = 180,
     ):
         self.api_keys = api_keys if api_keys else []
         self.current_key_index = 0
@@ -191,6 +195,10 @@ class GeminiImageGenerator:
         self.rotate_retry_angles = tuple(rotate_retry_angles)
         # 每次生图都作为系统指令发给模型，留空则不发送
         self.system_prompt = (system_prompt or "").strip()
+        # 外部中继地址，留空表示不走中继；中继没出图时改走 API
+        self.relay_url = (relay_url or "").strip().rstrip("/")
+        self.relay_token = (relay_token or "").strip()
+        self.relay_timeout = max(10, int(relay_timeout or 180))
         self._session: aiohttp.ClientSession | None = None
 
     def _get_current_api_key(self) -> str:
@@ -309,12 +317,7 @@ class GeminiImageGenerator:
         logger.debug(
             f"[Gemini Image] generate_image params - Model: {self.model}, Aspect: {aspect_ratio}, Size: {image_size}, Thinking: {thinking_level}, Search: {self.search_types}, TaskID: {task_id}"
         )
-        if not self.api_keys:
-            return None, "未配置 API Key，请联系管理员在插件配置中填写", []
-
         prefix = f"[{task_id}] " if task_id else ""
-        thinking_level = self._resolve_thinking_level(thinking_level, prefix)
-        search_types = self._resolve_search_types(prefix)
 
         # 转换所有图片格式
         converted_images = []
@@ -324,6 +327,19 @@ class GeminiImageGenerator:
                     image_data, mime_type
                 )
                 converted_images.append((converted_data, converted_mime))
+
+        if self.relay_url:
+            relay_images = await self._generate_via_relay(
+                prompt, converted_images, aspect_ratio, image_size, prefix
+            )
+            if relay_images:
+                return relay_images, None, []
+
+        if not self.api_keys:
+            return None, "未配置 API Key，请联系管理员在插件配置中填写", []
+
+        thinking_level = self._resolve_thinking_level(thinking_level, prefix)
+        search_types = self._resolve_search_types(prefix)
 
         result = await self._generate_with_retries(
             prompt,
@@ -372,6 +388,73 @@ class GeminiImageGenerator:
                 last_error = result[1]
 
         return None, last_error, []
+
+    async def _generate_via_relay(
+        self,
+        prompt: str,
+        images_data: list[tuple[bytes, str]],
+        aspect_ratio: str | None,
+        image_size: str | None,
+        prefix: str,
+    ) -> list[bytes] | None:
+        """把生图请求交给外部中继，出图就返回图片，否则返回 None 由调用方改走 API
+
+        中继协议：POST {relay_url}/generate，请求体为
+        {prompt, images: [{mime_type, data(base64)}], aspect_ratio, image_size, timeout}，
+        成功返回 200 和 {images: [{mime_type, data(base64)}]}，其他状态码带 {error} 表示没出图。
+        """
+        payload = {
+            "prompt": prompt,
+            "images": [
+                {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}
+                for data, mime in images_data
+            ],
+            "aspect_ratio": aspect_ratio,
+            "image_size": image_size,
+            "timeout": self.relay_timeout,
+        }
+        headers = (
+            {"Authorization": f"Bearer {self.relay_token}"} if self.relay_token else {}
+        )
+        try:
+            # 中继一般在内网，不走插件配置的代理；多给 10 秒让中继自己先报超时
+            async with self._get_session().post(
+                f"{self.relay_url}/generate",
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=self.relay_timeout + 10, connect=5),
+            ) as resp:
+                text = await resp.text()
+            if resp.status != 200:
+                try:
+                    reason = json.loads(text).get("error") or text
+                except (ValueError, AttributeError):
+                    reason = text
+                logger.info(
+                    f"[Gemini Image] {prefix}中继没有出图（HTTP {resp.status}：{str(reason)[:200]}），改走 API"
+                )
+                return None
+            images = [
+                base64.b64decode(item["data"])
+                for item in json.loads(text).get("images") or []
+            ]
+        except (
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as e:
+            logger.info(
+                f"[Gemini Image] {prefix}中继不可用（{type(e).__name__}：{e}），改走 API"
+            )
+            return None
+        if not images:
+            logger.info(f"[Gemini Image] {prefix}中继没有返回图片，改走 API")
+            return None
+        logger.info(f"[Gemini Image] {prefix}已通过中继生成 {len(images)} 张图片")
+        return images
 
     async def _generate_with_retries(
         self,

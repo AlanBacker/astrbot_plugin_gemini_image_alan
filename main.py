@@ -296,6 +296,9 @@ class GeminiImagePlugin(Star):
             if self.rotate_retry
             else (),
             system_prompt=self.system_prompt,
+            relay_url=self.relay_url,
+            relay_token=self.relay_token,
+            relay_timeout=self.relay_timeout,
         )
 
         self.background_tasks: set[asyncio.Task] = set()
@@ -370,6 +373,15 @@ class GeminiImagePlugin(Star):
         )
         self.safety_settings = generate_config.get("safety_settings", "BLOCK_NONE")
         self.max_image_size_mb = generate_config.get("max_image_size_mb", 10)
+
+        # 外部中继：开启且填了地址才先走中继，没出图时改走上面的 API
+        relay_config = self.config.get("relay_config", {})
+        relay_enabled = self._as_bool(relay_config.get("enable", False), default=False)
+        self.relay_url = (
+            str(relay_config.get("url") or "").strip() if relay_enabled else ""
+        )
+        self.relay_token = str(relay_config.get("token") or "").strip()
+        self.relay_timeout = relay_config.get("timeout", 180)
 
         # 验证并发配置
         max_concurrent = generate_config.get(

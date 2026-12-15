@@ -893,5 +893,91 @@ class ErrorMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("请联系管理员", error)
 
 
+class RelayTests(unittest.IsolatedAsyncioTestCase):
+    """先走外部中继，中继没出图时改走 API"""
+
+    def start_relay(self, status: int, body: dict) -> str:
+        """起一个本地中继，按给定状态码和内容回复，并记下收到的请求"""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        received = self.received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                received.append(
+                    (
+                        self.path,
+                        self.headers.get("Authorization"),
+                        json.loads(self.rfile.read(length)),
+                    )
+                )
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/"
+
+    def make_relay_generator(self, relay_url: str):
+        generator = GeminiImageGenerator(
+            api_keys=["key"],
+            base_url="https://generativelanguage.googleapis.com",
+            model="gemini-nano-banana-3",
+            relay_url=relay_url,
+            relay_token="secret",
+            relay_timeout=20,
+        )
+        self.api_calls = []
+
+        async def fake_try(prompt, images_data, *args):
+            self.api_calls.append(prompt)
+            return [b"api-image"], None, []
+
+        generator._try_generate_with_current_key = fake_try
+        self.addAsyncCleanup(generator.close_session)
+        return generator
+
+    async def test_relay_image_skips_api(self):
+        relay_image = base64.b64encode(b"relay-image").decode()
+        url = self.start_relay(
+            200, {"images": [{"mime_type": "image/jpeg", "data": relay_image}]}
+        )
+        generator = self.make_relay_generator(url)
+        reference = make_marked_png()
+
+        images, error, sources = await generator.generate_image(
+            "画只猫", [(reference, "image/png")], aspect_ratio=None, image_size="1K"
+        )
+
+        self.assertEqual((images, error, sources), ([b"relay-image"], None, []))
+        self.assertEqual(self.api_calls, [])
+        path, auth, payload = self.received[0]
+        self.assertEqual((path, auth), ("/generate", "Bearer secret"))
+        self.assertEqual(payload["prompt"], "画只猫")
+        self.assertEqual(payload["image_size"], "1K")
+        self.assertIsNone(payload["aspect_ratio"])
+        self.assertEqual(base64.b64decode(payload["images"][0]["data"]), reference)
+
+    async def test_relay_failure_or_outage_falls_back_to_api(self):
+        url = self.start_relay(429, {"error": "quota used up"})
+        for relay_url in (url, "http://127.0.0.1:9"):
+            generator = self.make_relay_generator(relay_url)
+
+            images, error, _ = await generator.generate_image("画只猫")
+
+            self.assertEqual((images, error), ([b"api-image"], None))
+            self.assertEqual(self.api_calls, ["画只猫"])
+
+
 if __name__ == "__main__":
     unittest.main()
