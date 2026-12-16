@@ -285,6 +285,37 @@
       }
     }
   },
+  "stats_config": {
+    "description": "生图统计",
+    "hint": "插件会按天记录生图任务、中继和 API 的调用次数，以及 API 返回的实际 token 用量，在 WebUI 插件页面「会话与统计」的统计标签里查看。填写下面的单价后会按 token 估算 API 费用；token 只有 Gemini 接口格式会返回",
+    "type": "object",
+    "items": {
+      "currency": {
+        "description": "货币符号",
+        "hint": "估算费用前显示的符号，例如 $ 或 ¥",
+        "type": "string",
+        "default": "$"
+      },
+      "price_input": {
+        "description": "输入单价（每百万 token）",
+        "hint": "提示词和参考图的输入 token 单价，填 0 不计入估算",
+        "type": "float",
+        "default": 0
+      },
+      "price_text": {
+        "description": "文字输出单价（每百万 token）",
+        "hint": "文字输出和思考 token 的单价（思考 token 按文字输出计费），填 0 不计入估算",
+        "type": "float",
+        "default": 0
+      },
+      "price_image": {
+        "description": "图片输出单价（每百万 token）",
+        "hint": "图片输出 token 的单价，填 0 不计入估算",
+        "type": "float",
+        "default": 0
+      }
+    }
+  },
   "presets": {
     "description": "预设提示词",
     "hint": "预定义的图片生成提示词模板,格式为 '名称:提示词',每行一个预设。使用 /生图 <预设名称> 快速生成图片",

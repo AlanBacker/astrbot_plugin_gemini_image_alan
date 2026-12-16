@@ -14,6 +14,7 @@ from typing import Any
 
 from rate_limit import RateLimitStore
 from session_registry import SessionRegistry, describe_subject
+from usage_stats import UsageStats
 
 PLUGIN_NAME = "astrbot_plugin_gemini_image_alan"
 
@@ -312,6 +313,7 @@ PANEL_METHODS = (
     "_read_panel_payload",
     "_read_panel_subject",
     "panel_list_sessions",
+    "panel_usage_stats",
     "panel_set_usage",
     "panel_reset_usage",
     "panel_reset_all",
@@ -376,6 +378,9 @@ class PanelApiTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.context = _FakeContext()
         self.plugin.rate_limit_store = RateLimitStore(data_dir)
         self.plugin.session_registry = SessionRegistry(data_dir)
+        self.plugin.usage_stats = UsageStats(data_dir)
+        self.plugin.api_type = "gemini"
+        self.plugin.relay_url = "http://relay"
         self.plugin.generator = None
         self.plugin.background_tasks = set()
         self.plugin.config = _FakeConfig(
@@ -580,6 +585,38 @@ class PanelApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records["20"]["name"], "小明")
         self.assertNotIn("30", records)
 
+    async def test_usage_stats_returns_days_and_prices(self):
+        self.plugin.usage_stats.add(tasks=2, tasks_sent=1, api_requests=1)
+        self.plugin.config["stats_config"] = {
+            "currency": " ¥ ",
+            "price_input": 1.5,
+            "price_text": "7.5",
+            "price_image": "abc",
+        }
+
+        result = await self.call("panel_usage_stats")
+
+        self.assertEqual(result["status"], "ok")
+        data = result["data"]
+        self.assertEqual(data["prices"], {"input": 1.5, "text": 7.5, "image": 0.0})
+        self.assertEqual(data["currency"], "¥")
+        self.assertEqual((data["api_type"], data["relay_enabled"]), ("gemini", True))
+        self.assertEqual(len(data["days"]), 1)
+        self.assertEqual(
+            (data["days"][0]["tasks"], data["days"][0]["tasks_sent"]), (2, 1)
+        )
+
+        # 没填单价时价格为 0，页面不显示估算费用
+        del self.plugin.config["stats_config"]
+        data = (await self.call("panel_usage_stats"))["data"]
+        self.assertEqual(data["prices"], {"input": 0.0, "text": 0.0, "image": 0.0})
+        self.assertEqual(data["currency"], "$")
+
+        self.plugin.usage_stats.path.write_text("[]", encoding="utf-8")
+        result = await self.call("panel_usage_stats")
+        self.assertEqual(result["status"], "error")
+        self.assertIn("统计记录读取失败", result["message"])
+
     async def test_routes_match_page_and_are_removed_on_terminate(self):
         self.plugin._register_web_apis()
         other_handler = object()
@@ -661,6 +698,28 @@ class EntrypointTests(unittest.TestCase):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
         }
         self.assertIn("_record_session_success", called)
+
+    def test_every_task_is_counted_once_when_it_ends(self):
+        method = next(
+            node
+            for node in _plugin_class(_main_module()).body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "_generate_and_send_image_async"
+        )
+        stats_calls = [
+            node
+            for node in ast.walk(method)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and ast.unparse(node.func) == "self.usage_stats.add"
+        ]
+        self.assertEqual(len(stats_calls), 1)
+        # 只在 finally 里记一次，生成失败、发送失败、被取消都会计入
+        outer_try = next(node for node in method.body if isinstance(node, ast.Try))
+        self.assertIn(
+            stats_calls[0],
+            [node for item in outer_try.finalbody for node in ast.walk(item)],
+        )
 
     def test_page_files_and_i18n_exist(self):
         page_dir = Path("pages/sessions")

@@ -5,11 +5,14 @@ const AUTO_REFRESH_MS = 30000;
 const MODE_TEXT = { disable: "关闭", blacklist: "黑名单", whitelist: "白名单" };
 
 const state = {
+  tab: "sessions",
   data: null,
+  stats: null,
   clockOffset: 0, // 服务器时间减本地时间（毫秒），相对时间按服务器时钟计算
   kind: "all",
   query: "",
   sort: "recent",
+  days: 1, // 统计页汇总的天数
   loading: false,
 };
 
@@ -55,6 +58,12 @@ function displayName(session) {
 
 function findSession(subject) {
   return state.data?.sessions.find((item) => item.subject === subject);
+}
+
+function selectSegment(group, button) {
+  for (const item of group.querySelectorAll("button")) {
+    item.setAttribute("aria-checked", String(item === button));
+  }
 }
 
 // ---------- 提示 ----------
@@ -477,7 +486,7 @@ $("list").addEventListener("click", (event) => {
   handlers[button.dataset.action]?.(session);
 });
 
-$("refresh").addEventListener("click", () => load());
+$("refresh").addEventListener("click", () => refresh());
 $("reset-all").addEventListener("click", resetAll);
 $("search").addEventListener("input", (event) => {
   state.query = event.target.value;
@@ -491,10 +500,201 @@ $("kind-filter").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-kind]");
   if (!button) return;
   state.kind = button.dataset.kind;
-  for (const item of $("kind-filter").querySelectorAll("button")) {
-    item.setAttribute("aria-checked", String(item === button));
-  }
+  selectSegment($("kind-filter"), button);
   if (state.data) renderList();
+});
+
+// ---------- 统计 ----------
+
+function num(value) {
+  return Number(value || 0).toLocaleString("zh-CN");
+}
+
+function percent(part, whole) {
+  return whole ? `${Math.round((part / whole) * 100)}%` : "—";
+}
+
+function hasPrices() {
+  const { prices } = state.stats;
+  return prices.input + prices.text + prices.image > 0;
+}
+
+// 按配置的每百万 token 单价估算 API 费用
+function cost(counts) {
+  const { prices } = state.stats;
+  return (
+    ((counts.input_tokens || 0) * prices.input +
+      (counts.text_tokens || 0) * prices.text +
+      (counts.image_tokens || 0) * prices.image) /
+    1e6
+  );
+}
+
+function money(value, digits = 2) {
+  return `${state.stats.currency}${value.toFixed(digits)}`;
+}
+
+function sumDays(days) {
+  const total = {};
+  for (const day of days) {
+    for (const [key, value] of Object.entries(day)) {
+      if (key !== "date" && key !== "start") total[key] = (total[key] || 0) + value;
+    }
+  }
+  return total;
+}
+
+function renderUsageCards(days) {
+  const total = sumDays(days);
+  const tasks = total.tasks || 0;
+  const sent = total.tasks_sent || 0;
+  const relayRequests = total.relay_requests || 0;
+  const relayImages = total.relay_images || 0;
+  const apiRequests = total.api_requests || 0;
+  const apiImages = total.api_images || 0;
+  const apiErrors = total.api_errors || 0;
+  const tokens = (total.input_tokens || 0) + (total.text_tokens || 0) + (total.image_tokens || 0);
+
+  const cards = [
+    ["生图任务", num(tasks), tasks ? `成功发送 ${num(sent)} · 失败 ${num(tasks - sent)}` : "没有任务"],
+    [
+      "中继出图 / 请求",
+      relayRequests || state.stats.relay_enabled ? `${num(relayImages)} / ${num(relayRequests)}` : "未启用",
+      relayRequests
+        ? `出图率 ${percent(relayImages, relayRequests)} · 占全部出图 ${percent(relayImages, relayImages + apiImages)}`
+        : "没有请求",
+    ],
+    [
+      "API 请求",
+      num(apiRequests),
+      apiRequests
+        ? `出图 ${num(apiImages)} · 没出图 ${num(apiRequests - apiImages - apiErrors)} · 报错 ${num(apiErrors)}`
+        : "没有请求",
+    ],
+  ];
+  if (hasPrices()) {
+    const spent = cost(total);
+    const sub = [`${num(tokens)} token`];
+    if (apiImages) sub.push(`平均每次出图 ${money(spent / apiImages, 3)}`);
+    // 这段时间实际统计满一天后，按平均用量推算 30 天
+    const covered = (serverNow() - Math.max(state.stats.since, days[0]?.start || 0)) / 86400;
+    if (state.days > 1 && covered >= 1) sub.push(`30天约 ${money((spent / covered) * 30)}`);
+    cards.push(["API 估算费用", money(spent), sub.join(" · ")]);
+  } else {
+    cards.push(["API token", num(tokens), "在插件配置里填写单价后显示估算费用"]);
+  }
+  $("usage-cards").innerHTML = cards
+    .map(
+      ([label, value, sub]) => `
+        <div class="stat">
+          <div class="stat-label">${esc(label)}</div>
+          <div class="stat-value">${esc(value)}</div>
+          <div class="stat-sub">${esc(sub)}</div>
+        </div>`,
+    )
+    .join("");
+}
+
+function usageCells(counts) {
+  const cell = (value) => `<td${value ? "" : ' class="zero"'}>${num(value)}</td>`;
+  const apiNoImage = (counts.api_requests || 0) - (counts.api_images || 0) - (counts.api_errors || 0);
+  const cells = [
+    cell(counts.tasks),
+    cell(counts.tasks_sent),
+    `<td${counts.relay_requests ? "" : ' class="zero"'}>${num(counts.relay_images)} / ${num(counts.relay_requests)}</td>`,
+    cell(counts.api_requests),
+    cell(counts.api_images),
+    cell(apiNoImage),
+    cell(counts.api_errors),
+    cell(counts.input_tokens),
+    cell(counts.text_tokens),
+    cell(counts.image_tokens),
+  ];
+  if (hasPrices()) cells.push(`<td>${money(cost(counts))}</td>`);
+  return cells.join("");
+}
+
+function renderUsageTable(days) {
+  if (!days.length) {
+    $("usage-table").innerHTML =
+      '<div class="empty">还没有统计记录。更新到这个版本后，新的生图任务会从这里开始统计。</div>';
+    return;
+  }
+  const head = [
+    "日期", "任务", "成功发送", "中继 出图/请求", "API 请求", "API 出图", "没出图", "报错",
+    "输入 token", "文字/思考 token", "图片 token",
+  ];
+  if (hasPrices()) head.push("估算费用");
+  const rows = [...days]
+    .reverse()
+    .map((day) => `<tr><td>${esc(day.date)}</td>${usageCells(day)}</tr>`)
+    .join("");
+  const foot = days.length > 1 ? `<tfoot><tr><td>合计</td>${usageCells(sumDays(days))}</tr></tfoot>` : "";
+  $("usage-table").innerHTML = `
+    <table class="usage-table">
+      <thead><tr>${head.map((text) => `<th>${text}</th>`).join("")}</tr></thead>
+      <tbody>${rows}</tbody>
+      ${foot}
+    </table>`;
+}
+
+function renderUsage(errorMessage = "") {
+  const notices = [];
+  if (errorMessage) notices.push(`<div class="notice error">${esc(errorMessage)}</div>`);
+  if (state.stats) {
+    const { since, api_type: apiType } = state.stats;
+    $("usage-since").textContent = since ? `统计开始于 ${formatAbsolute(since)}` : "";
+    if (apiType !== "gemini") {
+      notices.push(
+        `<div class="notice">当前接口格式（${esc(apiType)}）不返回 token 用量，只统计次数，无法估算费用。</div>`,
+      );
+    }
+    // 服务器只返回开始统计之后的日子
+    const days = state.stats.days.slice(-state.days);
+    renderUsageCards(days);
+    renderUsageTable(days);
+  }
+  $("usage-notices").innerHTML = notices.join("");
+}
+
+async function loadStats() {
+  if (state.loading) return;
+  state.loading = true;
+  $("refresh").disabled = true;
+  try {
+    const data = await bridge.apiGet("stats");
+    state.stats = data;
+    state.clockOffset = data.now * 1000 - Date.now();
+    renderUsage();
+  } catch (error) {
+    renderUsage(`加载失败: ${error?.message || error}`);
+    if (!state.stats) $("usage-table").innerHTML = '<div class="empty">加载失败</div>';
+  } finally {
+    state.loading = false;
+    $("refresh").disabled = false;
+  }
+}
+
+function refresh() {
+  return state.tab === "stats" ? loadStats() : load();
+}
+
+$("tabs").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-tab]");
+  if (!button || button.dataset.tab === state.tab) return;
+  state.tab = button.dataset.tab;
+  selectSegment($("tabs"), button);
+  $("sessions-view").hidden = state.tab !== "sessions";
+  $("stats-view").hidden = state.tab !== "stats";
+  $("reset-all").hidden = state.tab !== "sessions";
+  refresh();
+});
+$("period").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-days]");
+  if (!button) return;
+  state.days = Number(button.dataset.days);
+  selectSegment($("period"), button);
+  if (state.stats) renderUsage();
 });
 
 // ---------- 启动 ----------
@@ -508,7 +708,7 @@ async function main() {
   await bridge.ready();
   await load();
   setInterval(() => {
-    if (document.visibilityState === "visible" && $("dialog").hidden) load();
+    if (document.visibilityState === "visible" && $("dialog").hidden) refresh();
   }, AUTO_REFRESH_MS);
 }
 

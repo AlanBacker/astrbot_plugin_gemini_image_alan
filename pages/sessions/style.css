@@ -532,6 +532,64 @@ h1 {
   color: #fff;
 }
 
+/* ---------- 统计 ---------- */
+
+.usage-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-table th,
+.usage-table td {
+  padding: 8px 14px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.usage-table th:first-child,
+.usage-table td:first-child {
+  text-align: left;
+}
+
+.usage-table thead th {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.usage-table tbody tr + tr td {
+  border-top: 1px solid var(--border);
+}
+
+.usage-table tbody tr:hover {
+  background: var(--surface-2);
+}
+
+.usage-table tfoot td {
+  font-weight: 600;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+}
+
+.usage-table .zero {
+  color: var(--muted);
+}
+
 /* ---------- 窄屏：表格改为卡片 ---------- */
 
 @media (max-width: 1100px) {

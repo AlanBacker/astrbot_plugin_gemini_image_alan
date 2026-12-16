@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import sys
+import tempfile
 import types
 import unittest
 from io import BytesIO
@@ -41,6 +42,7 @@ from gemini_generator import (
     get_supported_search_types,
     get_supported_thinking_levels,
 )
+from usage_stats import UsageStats
 
 
 def make_generator(
@@ -1036,6 +1038,141 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error, "被拦截")
         self.assertEqual(len(relay_calls), 1)
         self.assertEqual(len(self.api_calls), 9)
+
+
+class UsageRecordingTests(unittest.IsolatedAsyncioTestCase):
+    """每次中继和 API 调用都记入统计"""
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.stats = UsageStats(Path(temp_dir.name))
+
+    def today(self) -> dict:
+        days = self.stats.daily(1)["days"]
+        return {
+            key: value for key, value in (days[0] if days else {}).items()
+            if key not in ("date", "start")
+        }
+
+    async def run_gemini(self, response=None, error=None):
+        generator = make_generator("gemini-nano-banana-3")
+        generator.usage_stats = self.stats
+
+        async def fake_request(session, payload, task_id=None):
+            if error:
+                raise error
+            return response
+
+        generator._get_session = lambda: None
+        generator._make_gemini_request = fake_request
+        return await generator._generate_gemini("画猫", [], "1:1", "1K")
+
+    async def test_gemini_tokens_come_from_usage_metadata(self):
+        image = base64.b64encode(b"final").decode()
+        response = {
+            "candidates": [{"content": {"parts": [{"inlineData": {"data": image}}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 1200,
+                "toolUsePromptTokenCount": 30,
+                "candidatesTokenCount": 1500,
+                "thoughtsTokenCount": 4000,
+                "candidatesTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 380},
+                    {"modality": "IMAGE", "tokenCount": 1120},
+                ],
+            },
+        }
+
+        images, error, _ = await self.run_gemini(response=response)
+
+        self.assertEqual((images, error), ([b"final"], None))
+        self.assertEqual(
+            self.today(),
+            {
+                "api_requests": 1,
+                "api_images": 1,
+                "input_tokens": 1230,
+                "text_tokens": 4380,
+                "image_tokens": 1120,
+            },
+        )
+
+    async def test_no_image_and_errors_are_counted(self):
+        no_image = {
+            "candidates": [{"finishReason": "IMAGE_SAFETY"}],
+            "usageMetadata": {"promptTokenCount": 900, "thoughtsTokenCount": 500},
+        }
+        with self.assertLogs("gemini_image_test", level="WARNING"):
+            await self.run_gemini(response=no_image)
+        await self.run_gemini(error=ApiResponseError(500, "boom"))
+        with self.assertLogs("gemini_image_test", level="ERROR"):
+            await self.run_gemini(error=asyncio.TimeoutError())
+
+        self.assertEqual(
+            self.today(),
+            {"api_requests": 3, "api_errors": 2, "input_tokens": 900, "text_tokens": 500},
+        )
+
+    async def test_openai_format_counts_requests_only(self):
+        generator = make_generator("gemini-nano-banana-3", api_type="openai")
+        generator.usage_stats = self.stats
+        results = iter([([b"x"], None), (None, "被拦截")])
+
+        async def fake_openai(*args, **kwargs):
+            return next(results)
+
+        generator._generate_openai = fake_openai
+        await generator._try_generate_with_current_key("画猫", [], "1:1", "1K")
+        await generator._try_generate_with_current_key("画猫", [], "1:1", "1K")
+
+        self.assertEqual(self.today(), {"api_requests": 2, "api_images": 1})
+
+    async def test_relay_requests_are_counted(self):
+        relay = RelayTests()
+        relay._cleanups = []
+        self.addCleanup(relay.doCleanups)
+        image = base64.b64encode(b"relay-image").decode()
+        ok_url = relay.start_relay(
+            200, {"images": [{"mime_type": "image/jpeg", "data": image}]}
+        )
+        failing_url = relay.start_relay(502, {"error": "no image generated"})
+
+        for url in (ok_url, failing_url):
+            generator = GeminiImageGenerator(
+                api_keys=["key"],
+                base_url="https://generativelanguage.googleapis.com",
+                model="gemini-nano-banana-3",
+                relay_url=url,
+                relay_timeout=20,
+                usage_stats=self.stats,
+            )
+
+            async def fake_try(prompt, images_data, *args):
+                return [b"api-image"], None, []
+
+            generator._try_generate_with_current_key = fake_try
+            self.addAsyncCleanup(generator.close_session)
+            await generator.generate_image("画只猫")
+
+        self.assertEqual(self.today(), {"relay_requests": 2, "relay_images": 1})
+
+    async def test_stats_write_failure_does_not_break_generation(self):
+        class BrokenStats:
+            def add(self, **counts):
+                raise OSError("disk full")
+
+        generator = make_generator("gemini-nano-banana-3", api_type="openai")
+        generator.usage_stats = BrokenStats()
+
+        async def fake_openai(*args, **kwargs):
+            return [b"x"], None
+
+        generator._generate_openai = fake_openai
+        with self.assertLogs("gemini_image_test", level="WARNING"):
+            result = await generator._try_generate_with_current_key("画猫", [], "1:1", "1K")
+
+        self.assertEqual(result, ([b"x"], None, []))
 
 
 if __name__ == "__main__":

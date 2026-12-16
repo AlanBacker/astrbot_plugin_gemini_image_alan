@@ -11,11 +11,15 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from io import BytesIO
+from typing import TYPE_CHECKING
 
 import aiohttp
 from PIL import Image, ImageOps
 
 from astrbot.api import logger
+
+if TYPE_CHECKING:
+    from .usage_stats import UsageStats
 
 # 支持调节思考等级的模型（按名称片段匹配），值为该模型可用的等级
 THINKING_LEVEL_MODELS = {
@@ -180,6 +184,7 @@ class GeminiImageGenerator:
         relay_url: str = "",
         relay_token: str = "",
         relay_timeout: int = 180,
+        usage_stats: UsageStats | None = None,
     ):
         self.api_keys = api_keys if api_keys else []
         self.current_key_index = 0
@@ -199,7 +204,18 @@ class GeminiImageGenerator:
         self.relay_url = (relay_url or "").strip().rstrip("/")
         self.relay_token = (relay_token or "").strip()
         self.relay_timeout = max(10, int(relay_timeout or 180))
+        # 每次中继和 API 调用都记入统计，为 None 时不统计
+        self.usage_stats = usage_stats
         self._session: aiohttp.ClientSession | None = None
+
+    def _record(self, **counts: int) -> None:
+        """把一次调用的计数记入统计，写入失败只记日志，不影响生图"""
+        if not self.usage_stats:
+            return
+        try:
+            self.usage_stats.add(**counts)
+        except Exception as e:
+            logger.warning(f"[Gemini Image] 生图统计写入失败: {e}")
 
     def _get_current_api_key(self) -> str:
         """获取当前使用的 API Key"""
@@ -334,6 +350,7 @@ class GeminiImageGenerator:
             relay_images, use_relay = await self._generate_via_relay(
                 prompt, converted_images, aspect_ratio, image_size, prefix
             )
+            self._record(relay_requests=1, relay_images=1 if relay_images else 0)
             if relay_images:
                 return relay_images, None, []
 
@@ -375,6 +392,9 @@ class GeminiImageGenerator:
                 if use_relay:
                     relay_images, use_relay = await self._generate_via_relay(
                         prompt, rotated_images, aspect_ratio, image_size, prefix
+                    )
+                    self._record(
+                        relay_requests=1, relay_images=1 if relay_images else 0
                     )
                     if relay_images:
                         images = await asyncio.to_thread(
@@ -660,6 +680,8 @@ class GeminiImageGenerator:
             images, error = await self._generate_openai(
                 prompt, images_data, aspect_ratio, image_size, task_id, thinking_level
             )
+        # 这两种格式不区分报错和没出图，也不统计 token
+        self._record(api_requests=1, api_images=1 if images else 0)
         return images, error, []
 
     def _log_payload(self, payload: dict, provider: str):
@@ -1089,6 +1111,27 @@ class GeminiImageGenerator:
             response_data = await self._make_gemini_request(session, payload, task_id)
 
             result_image_data = self._extract_gemini_image(response_data, task_id)
+            # 记下接口返回的这次请求的 token 用量：思考 token 按文字输出计，
+            # 联网搜索带进来的 token 按输入计
+            usage = (response_data or {}).get("usageMetadata") or {}
+            image_tokens = sum(
+                int(item.get("tokenCount") or 0)
+                for item in usage.get("candidatesTokensDetails") or []
+                if item.get("modality") == "IMAGE"
+            )
+            self._record(
+                api_requests=1,
+                api_images=1 if result_image_data else 0,
+                input_tokens=int(usage.get("promptTokenCount") or 0)
+                + int(usage.get("toolUsePromptTokenCount") or 0),
+                text_tokens=max(
+                    0,
+                    int(usage.get("candidatesTokenCount") or 0)
+                    - image_tokens
+                    + int(usage.get("thoughtsTokenCount") or 0),
+                ),
+                image_tokens=image_tokens,
+            )
             if result_image_data:
                 sources = self._extract_grounding_sources(response_data, task_id)
                 return result_image_data, None, sources
@@ -1096,8 +1139,10 @@ class GeminiImageGenerator:
             return None, self._describe_gemini_no_image(response_data, prefix), []
 
         except ApiResponseError as e:
+            self._record(api_requests=1, api_errors=1)
             return None, describe_http_error(e.status, e.text), []
         except Exception as e:
+            self._record(api_requests=1, api_errors=1)
             logger.error(f"[Gemini Image] {prefix}Gemini 生成失败: {e!r}")
             return None, describe_request_error(e), []
 

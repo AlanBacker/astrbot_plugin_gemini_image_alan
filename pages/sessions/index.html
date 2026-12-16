@@ -3,17 +3,21 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>会话管理</title>
+    <title>会话与统计</title>
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <main class="page">
       <header class="page-head">
         <div>
-          <h1>会话管理</h1>
-          <p class="muted">查看使用过生图功能的群聊和私聊，调整额度和权限名单。</p>
+          <h1>会话与统计</h1>
+          <p class="muted">查看使用过生图功能的群聊和私聊，调整额度和权限名单；查看每天的出图和 API 用量。</p>
         </div>
         <div class="head-actions">
+          <div class="segmented" role="radiogroup" aria-label="页面" id="tabs">
+            <button type="button" data-tab="sessions" aria-checked="true" role="radio">会话</button>
+            <button type="button" data-tab="stats" aria-checked="false" role="radio">统计</button>
+          </div>
           <button type="button" class="btn" id="refresh">刷新</button>
           <button type="button" class="btn btn-danger-outline" id="reset-all">
             重置全部额度
@@ -21,33 +25,53 @@
         </div>
       </header>
 
-      <section class="stats" id="stats" aria-label="概览"></section>
-      <div id="notices"></div>
+      <div id="sessions-view">
+        <section class="stats" id="stats" aria-label="概览"></section>
+        <div id="notices"></div>
 
-      <section class="panel">
-        <div class="toolbar">
-          <input
-            type="search"
-            id="search"
-            class="input search"
-            placeholder="搜索名称、备注或 ID"
-            autocomplete="off"
-          />
-          <div class="segmented" role="radiogroup" aria-label="会话类型" id="kind-filter">
-            <button type="button" data-kind="all" aria-checked="true" role="radio">全部</button>
-            <button type="button" data-kind="group" aria-checked="false" role="radio">群聊</button>
-            <button type="button" data-kind="private" aria-checked="false" role="radio">私聊</button>
+        <section class="panel">
+          <div class="toolbar">
+            <input
+              type="search"
+              id="search"
+              class="input search"
+              placeholder="搜索名称、备注或 ID"
+              autocomplete="off"
+            />
+            <div class="segmented" role="radiogroup" aria-label="会话类型" id="kind-filter">
+              <button type="button" data-kind="all" aria-checked="true" role="radio">全部</button>
+              <button type="button" data-kind="group" aria-checked="false" role="radio">群聊</button>
+              <button type="button" data-kind="private" aria-checked="false" role="radio">私聊</button>
+            </div>
+            <select id="sort" class="input select" aria-label="排序">
+              <option value="recent">最近使用</option>
+              <option value="day">24小时用量</option>
+              <option value="total">累计成功</option>
+            </select>
           </div>
-          <select id="sort" class="input select" aria-label="排序">
-            <option value="recent">最近使用</option>
-            <option value="day">24小时用量</option>
-            <option value="total">累计成功</option>
-          </select>
+          <div id="list" class="list" aria-live="polite">
+            <div class="empty">加载中…</div>
+          </div>
+        </section>
+      </div>
+
+      <div id="stats-view" hidden>
+        <div class="usage-head">
+          <div class="segmented" role="radiogroup" aria-label="统计范围" id="period">
+            <button type="button" data-days="1" aria-checked="true" role="radio">今天</button>
+            <button type="button" data-days="7" aria-checked="false" role="radio">近7天</button>
+            <button type="button" data-days="30" aria-checked="false" role="radio">近30天</button>
+          </div>
+          <span class="muted" id="usage-since"></span>
         </div>
-        <div id="list" class="list" aria-live="polite">
-          <div class="empty">加载中…</div>
-        </div>
-      </section>
+        <section class="stats" id="usage-cards" aria-label="统计概览"></section>
+        <div id="usage-notices"></div>
+        <section class="panel">
+          <div id="usage-table" class="table-wrap" aria-live="polite">
+            <div class="empty">加载中…</div>
+          </div>
+        </section>
+      </div>
     </main>
 
     <div class="overlay" id="dialog" hidden>

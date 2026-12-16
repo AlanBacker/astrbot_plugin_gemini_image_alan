@@ -33,6 +33,7 @@ from .gemini_generator import GeminiImageGenerator
 from .generation_tasks import GenerationTracker
 from .rate_limit import RateLimitStore
 from .session_registry import SessionRegistry, describe_subject
+from .usage_stats import UsageStats
 
 PLUGIN_NAME = "astrbot_plugin_gemini_image_alan"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_gemini_image"
@@ -273,6 +274,16 @@ class GeminiImagePlugin(Star):
         # 读取配置
         self._load_config()
 
+        current_data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
+        legacy_data_dir = current_data_dir.parent / LEGACY_PLUGIN_NAME
+        if migrate_legacy_data_dir(current_data_dir, legacy_data_dir):
+            logger.info("[Gemini Image] 已自动迁移原版插件数据")
+
+        self.data_dir = current_data_dir
+        self.rate_limit_store = RateLimitStore(self.data_dir)
+        self.session_registry = SessionRegistry(self.data_dir)
+        self.usage_stats = UsageStats(self.data_dir)
+
         # 初始化生成器
         self.generator = GeminiImageGenerator(
             api_keys=self.api_keys,
@@ -299,20 +310,12 @@ class GeminiImagePlugin(Star):
             relay_url=self.relay_url,
             relay_token=self.relay_token,
             relay_timeout=self.relay_timeout,
+            usage_stats=self.usage_stats,
         )
 
         self.background_tasks: set[asyncio.Task] = set()
         self.generation_tracker = GenerationTracker()
         self._generation_semaphore = asyncio.Semaphore(self.max_concurrent_generations)
-
-        current_data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
-        legacy_data_dir = current_data_dir.parent / LEGACY_PLUGIN_NAME
-        if migrate_legacy_data_dir(current_data_dir, legacy_data_dir):
-            logger.info("[Gemini Image] 已自动迁移原版插件数据")
-
-        self.data_dir = current_data_dir
-        self.rate_limit_store = RateLimitStore(self.data_dir)
-        self.session_registry = SessionRegistry(self.data_dir)
 
         # 注册工具到 LLM
         if self.enable_llm_tool:
@@ -1314,6 +1317,11 @@ class GeminiImagePlugin(Star):
             )
         finally:
             self.generation_tracker.finish(task_id, sent=image_sent)
+            # 图片发到会话里才算成功，生成失败、发送失败和被取消都算失败
+            try:
+                self.usage_stats.add(tasks=1, tasks_sent=1 if image_sent else 0)
+            except Exception as e:
+                logger.warning(f"[Gemini Image] 生图统计写入失败: {e}")
             if (
                 not rate_limit_recorded
                 and rate_limit_subject_id
@@ -1334,6 +1342,7 @@ class GeminiImagePlugin(Star):
             return
         routes = (
             ("sessions", self.panel_list_sessions, ["GET"], "列出会话与额度"),
+            ("stats", self.panel_usage_stats, ["GET"], "生图统计"),
             ("sessions/usage", self.panel_set_usage, ["POST"], "修改会话已用次数"),
             ("sessions/reset", self.panel_reset_usage, ["POST"], "重置会话额度"),
             ("sessions/reset_all", self.panel_reset_all, ["POST"], "重置全部额度"),
@@ -1452,6 +1461,32 @@ class GeminiImagePlugin(Star):
                 "permission_mode": mode,
                 "sessions": sessions,
                 "warning": warning,
+            }
+        )
+
+    async def panel_usage_stats(self):
+        try:
+            stats = self.usage_stats.daily(30)
+        except Exception as e:
+            return self._panel_error(
+                f"统计记录读取失败（{self.usage_stats.path}）: {e}"
+            )
+        # 单价为每百万 token 的价格，用来在页面上估算 API 费用，没填时为 0
+        stats_conf = self.config.get("stats_config", {})
+        prices = {}
+        for key in ("input", "text", "image"):
+            try:
+                prices[key] = max(0.0, float(stats_conf.get(f"price_{key}") or 0))
+            except (TypeError, ValueError):
+                prices[key] = 0.0
+        return self._panel_ok(
+            {
+                "now": time.time(),
+                **stats,
+                "prices": prices,
+                "currency": str(stats_conf.get("currency") or "$").strip()[:8],
+                "api_type": self.api_type,
+                "relay_enabled": bool(self.relay_url),
             }
         )
 
