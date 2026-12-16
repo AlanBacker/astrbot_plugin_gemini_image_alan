@@ -127,6 +127,12 @@
           "4K"
         ]
       },
+      "hd_enabled": {
+        "description": "启用高清生图",
+        "hint": "关闭后“高清生图”指令只提示改用“生图”，对话中让 AI 画的图也固定用默认分辨率，不能再选更高的分辨率。保存配置后立即生效",
+        "type": "bool",
+        "default": true
+      },
       "hd_resolution": {
         "description": "高清生图分辨率",
         "hint": "“高清生图”指令使用的分辨率（会覆盖预设里的分辨率）,仅 Gemini 3 系列、Nano Banana 2.1 和 Nano Banana 3 模型支持",

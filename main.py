@@ -194,6 +194,9 @@ class GeminiImageGenerationTool(FunctionTool[AstrAgentContext]):
 
         # 记录任务摘要
         res = kwargs.get("resolution", plugin.default_resolution)
+        if not plugin._hd_enabled():
+            # 关闭高清生图后，AI 也不能自己选更高的分辨率
+            res = plugin.default_resolution
         ar = kwargs.get("aspect_ratio", plugin.default_aspect_ratio)
         thinking_level = plugin.thinking_level
         img_count = len(images_data) if images_data else 0
@@ -589,6 +592,11 @@ class GeminiImagePlugin(Star):
         )
         return enabled, minute_limit, hour_limit, day_limit
 
+    def _hd_enabled(self) -> bool:
+        """是否允许高清生图，关闭时对话画图也只用默认分辨率，保存配置后立即生效"""
+        generate_config = self.config.get("generate_config", {})
+        return self._as_bool(generate_config.get("hd_enabled", True), default=True)
+
     def _get_hd_settings(self) -> tuple[str, int]:
         """读取高清生图的分辨率和每次消耗的额度份数，保存配置后立即生效"""
         generate_config = self.config.get("generate_config", {})
@@ -689,6 +697,10 @@ class GeminiImagePlugin(Star):
             # 权限不足
             if not self.perm_silent:
                 yield event.plain_result(self.perm_no_permission_reply)
+            return
+
+        if hd and not self._hd_enabled():
+            yield event.plain_result("❌ 高清生图已关闭，请使用“生图”指令")
             return
 
         masked_uid = (
@@ -855,13 +867,18 @@ class GeminiImagePlugin(Star):
 
         scope_label = "当前群" if group_id else "当前用户"
         hd_resolution, hd_cost = self._get_hd_settings()
+        hd_line = (
+            f"高清生图（{hd_resolution}）每次消耗 {hd_cost} 次额度"
+            if self._hd_enabled()
+            else "高清生图已关闭"
+        )
         yield event.plain_result(
             f"📊 {scope_label}生图额度（仅统计成功发送的图片）\n"
             f"最近1分钟: {snapshot['minute']}/{minute_limit}\n"
             f"最近1小时: {snapshot['hour']}/{hour_limit}\n"
             f"滚动24小时: {snapshot['day']}/{day_limit}\n"
             f"正在执行: {snapshot['pending']}\n"
-            f"高清生图（{hd_resolution}）每次消耗 {hd_cost} 次额度"
+            f"{hd_line}"
         )
 
     @filter.command("取消生图")

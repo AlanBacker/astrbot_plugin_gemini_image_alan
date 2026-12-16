@@ -88,6 +88,7 @@ class HdSettingsTests(unittest.TestCase):
         self.assertEqual(items["hd_quota_cost"]["default"], 2)
         self.assertIs(items["show_remaining_quota"]["default"], True)
         self.assertEqual(items["default_resolution"]["default"], "1K")
+        self.assertIs(items["hd_enabled"]["default"], True)
 
 
 class RemainingQuotaTests(unittest.IsolatedAsyncioTestCase):
@@ -172,6 +173,8 @@ class CommandFlowTests(unittest.IsolatedAsyncioTestCase):
             "generate_hd_image_command",
             "_run_generate_command",
             "_get_hd_settings",
+            "_hd_enabled",
+            "_as_bool",
             "_positive_int",
             "_get_rate_limit_subject",
         )()
@@ -237,6 +240,21 @@ class CommandFlowTests(unittest.IsolatedAsyncioTestCase):
         plugin.config = {"generate_config": {}}
         await self.run_command(plugin, "generate_hd_image_command", "高清生图 表情包")
         self.assertEqual(self.tasks[1]["resolution"], "2K")
+
+    async def test_hd_command_refused_when_hd_is_off(self):
+        plugin = self.make_plugin()
+        plugin.config = {"generate_config": {"hd_enabled": False}}
+
+        replies = await self.run_command(
+            plugin, "generate_hd_image_command", "高清生图 一只猫"
+        )
+        self.assertEqual(replies, ["❌ 高清生图已关闭，请使用“生图”指令"])
+        self.assertEqual(self.reserved, [])
+        self.assertEqual(self.tasks, [])
+
+        # 普通生图不受影响
+        replies = await self.run_command(plugin, "generate_image_command", "生图 一只猫")
+        self.assertEqual(replies, ["已开始生图任务"])
 
     async def test_normal_command_keeps_default_cost(self):
         plugin = self.make_plugin()
