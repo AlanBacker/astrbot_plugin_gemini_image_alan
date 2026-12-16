@@ -866,28 +866,56 @@ class GeminiImagePlugin(Star):
 
     @filter.command("取消生图")
     async def cancel_generation_command(self, event: AstrMessageEvent):
-        """取消自己在当前会话里还没生成出图片的生图任务，并退回额度"""
+        """取消自己在当前会话里还没生成出图片的生图任务，并退回额度
+
+        AstrBot 管理员引用别人的消息或 @ 别人发这条指令时，取消的是那个人的任务。
+        """
         user_id = self._get_event_user_id(event)
-        result = await self.generation_tracker.cancel(event.unified_msg_origin, user_id)
+        target_id = user_id
+        if event.is_admin():
+            self_id = str(event.get_self_id())
+            for component in event.message_obj.message or []:
+                if isinstance(component, Comp.Reply):
+                    other = str(getattr(component, "sender_id", "") or "")
+                elif isinstance(component, Comp.At):
+                    other = str(component.qq)
+                else:
+                    continue
+                if other and other not in ("all", self_id):
+                    target_id = other
+                    break
+        result = await self.generation_tracker.cancel(
+            event.unified_msg_origin, target_id
+        )
+        who = "你" if target_id == user_id else "该用户"
         lines = []
         if result.cancelled:
             count = len(result.cancelled)
             refund = sum(entry.quota_cost for entry in result.cancelled)
-            text = (
-                "✅ 已取消生图任务" if count == 1 else f"✅ 已取消 {count} 个生图任务"
-            )
+            done = "✅ 已取消" if target_id == user_id else "✅ 已取消该用户的"
+            text = f"{done}生图任务" if count == 1 else f"{done} {count} 个生图任务"
             if refund:
                 text += f"，{refund} 次额度已退回"
             lines.append(text)
             task_ids = ", ".join(entry.task_id for entry in result.cancelled)
-            logger.info(f"[Gemini Image] 用户取消了生图任务 [{task_ids}]")
+            if target_id == user_id:
+                logger.info(f"[Gemini Image] 用户取消了生图任务 [{task_ids}]")
+            else:
+                logger.info(
+                    f"[Gemini Image] 管理员 {user_id} 取消了用户 {target_id} 的生图任务 [{task_ids}]"
+                )
         if result.generated:
             text = "❌ 图片已经生成好了，无法取消"
             if any(entry.quota_cost for entry in result.generated):
                 text += "，额度不能退回"
             lines.append(text)
         if not lines:
-            lines.append("ℹ️ 你当前没有正在进行的生图任务")
+            text = f"ℹ️ {who}当前没有正在进行的生图任务"
+            if event.is_admin() and target_id == user_id:
+                text += (
+                    "\n要取消别人的任务，请引用对方的生图消息或 @ 对方再发“取消生图”"
+                )
+            lines.append(text)
         yield event.plain_result("\n".join(lines))
 
     async def _fetch_images_from_event(

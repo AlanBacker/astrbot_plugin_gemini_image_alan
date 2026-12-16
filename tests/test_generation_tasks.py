@@ -97,9 +97,34 @@ class GenerationTrackerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([entry.task_id for entry in result.generated], ["a"])
 
 
+class FakeComp:
+    class Reply:
+        def __init__(self, sender_id):
+            self.sender_id = sender_id
+
+    class At:
+        def __init__(self, qq):
+            self.qq = qq
+
+
+class CancelEvent(FakeEvent):
+    def __init__(self, admin=False, components=()):
+        super().__init__("取消生图")
+        self.admin = admin
+        self.message_obj = type("MessageObject", (), {"message": list(components)})()
+
+    def is_admin(self):
+        return self.admin
+
+    @staticmethod
+    def get_self_id():
+        return "bot"
+
+
 class CancelCommandTests(unittest.IsolatedAsyncioTestCase):
     def make_plugin(self, result: CancelResult):
         plugin = build_plugin_class("cancel_generation_command")()
+        plugin.cancel_generation_command.__func__.__globals__["Comp"] = FakeComp
         self.calls = []
 
         class FakeTracker:
@@ -115,13 +140,15 @@ class CancelCommandTests(unittest.IsolatedAsyncioTestCase):
     def entry(task_id, cost):
         return GenerationTask(task_id, "group", "u1", None, cost)
 
-    async def reply(self, result: CancelResult) -> str:
+    async def reply(
+        self, result: CancelResult, event: CancelEvent | None = None, target="u1"
+    ) -> str:
         plugin = self.make_plugin(result)
         replies = [
             text
-            async for text in plugin.cancel_generation_command(FakeEvent("取消生图"))
+            async for text in plugin.cancel_generation_command(event or CancelEvent())
         ]
-        self.assertEqual(self.calls, [("qq:GroupMessage:1", "u1")])
+        self.assertEqual(self.calls, [("qq:GroupMessage:1", target)])
         self.assertEqual(len(replies), 1)
         return replies[0]
 
@@ -159,6 +186,44 @@ class CancelCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             await self.reply(CancelResult()), "ℹ️ 你当前没有正在进行的生图任务"
+        )
+
+    async def test_admin_cancels_the_task_of_the_user_they_reply_to_or_at(self):
+        cancelled = CancelResult(cancelled=[self.entry("a", 1)])
+        for components in (
+            [FakeComp.Reply("u2"), FakeComp.At("u2")],
+            [FakeComp.At("bot"), FakeComp.At("u2")],
+        ):
+            self.assertEqual(
+                await self.reply(cancelled, CancelEvent(True, components), "u2"),
+                "✅ 已取消该用户的生图任务，1 次额度已退回",
+            )
+        self.assertEqual(
+            await self.reply(
+                CancelResult(), CancelEvent(True, [FakeComp.Reply("u2")]), "u2"
+            ),
+            "ℹ️ 该用户当前没有正在进行的生图任务",
+        )
+
+    async def test_reply_to_the_bot_or_by_non_admin_cancels_own_tasks(self):
+        hint = "\n要取消别人的任务，请引用对方的生图消息或 @ 对方再发“取消生图”"
+        # 管理员引用机器人的消息，或者什么都没引用：取消自己的，并提示怎么取消别人的
+        self.assertEqual(
+            await self.reply(
+                CancelResult(), CancelEvent(True, [FakeComp.Reply("bot")])
+            ),
+            "ℹ️ 你当前没有正在进行的生图任务" + hint,
+        )
+        self.assertEqual(
+            await self.reply(CancelResult(), CancelEvent(True)),
+            "ℹ️ 你当前没有正在进行的生图任务" + hint,
+        )
+        # 普通用户引用别人也只能取消自己的
+        self.assertEqual(
+            await self.reply(
+                CancelResult(), CancelEvent(False, [FakeComp.Reply("u2")])
+            ),
+            "ℹ️ 你当前没有正在进行的生图任务",
         )
 
 
